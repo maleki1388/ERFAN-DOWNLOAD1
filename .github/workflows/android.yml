@@ -1,0 +1,287 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14"
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/example/downloader
+
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "Downloader"
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.10.1" apply false
+              id("org.jetbrains.kotlin.android") version "2.2.0" apply false
+          }
+          EOF
+
+          echo "android.useAndroidX=true" > gradle.properties
+          echo "org.gradle.jvmargs=-Xmx3g" >> gradle.properties
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.downloader"
+              compileSdk = 35
+              defaultConfig {
+                  applicationId = "com.example.downloader"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+                  ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
+              }
+              packaging { jniLibs { useLegacyPackaging = true } }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+          }
+          kotlin { jvmToolchain(17) }
+          dependencies {
+              implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
+              implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1")
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+              <application
+                  android:label="عرفان دانلود"
+                  android:allowBackup="false"
+                  android:icon="@android:drawable/stat_sys_download_done"
+                  android:extractNativeLibs="true"
+                  android:requestLegacyExternalStorage="true"
+                  android:theme="@android:style/Theme.DeviceDefault">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTask"
+                      android:configChanges="orientation|screenSize|uiMode|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.SEND" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <data android:mimeType="text/plain" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/example/downloader/MainActivity.kt <<'EOF'
+          package com.example.downloader
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.media.MediaScannerConnection
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Environment
+          import android.view.WindowManager
+          import android.webkit.CookieManager
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import android.widget.*
+          import com.yausername.ffmpeg.FFmpeg
+          import com.yausername.youtubedl_android.YoutubeDL
+          import com.yausername.youtubedl_android.YoutubeDLRequest
+          import java.io.File
+          import kotlin.concurrent.thread
+
+          class MainActivity : Activity() {
+              private lateinit var input: EditText
+              private lateinit var button: Button
+              private lateinit var status: TextView
+
+              override fun onCreate(state: Bundle?) {
+                  super.onCreate(state)
+                  input = EditText(this).apply { hint = "لینک یوتیوب یا اینستاگرام" }
+                  button = Button(this).apply { text = "دانلود"; setOnClickListener { download() } }
+                  status = TextView(this).apply { text = "آماده"; textSize = 16f }
+                  val layout = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(48, 96, 48, 48)
+                      addView(input); addView(button)
+                  addView(Button(this@MainActivity).apply { text = "ورود به اینستاگرام (اختیاری)"; setOnClickListener { login() } })
+                  addView(status)
+                  }
+                  setContentView(layout)
+                  if (state == null) receive(intent)
+                  if (Build.VERSION.SDK_INT < 30)
+                      requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 1)
+              }
+
+              override fun onNewIntent(intent: Intent) {
+                  super.onNewIntent(intent)
+                  receive(intent)
+              }
+
+              private fun receive(intent: Intent) {
+                  val shared = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return
+                  if (!button.isEnabled) { show("صبر کنید دانلود قبلی تمام شود، بعد دوباره Share کنید"); return }
+                  input.setText(shared)
+                  download()
+              }
+
+              private fun show(message: String) = runOnUiThread { status.text = message }
+
+              private fun login() {
+                  if (!button.isEnabled) return
+                  val web = WebView(this)
+                  web.settings.javaScriptEnabled = true
+                  web.settings.domStorageEnabled = true
+                  web.webViewClient = WebViewClient()
+                  web.loadUrl("https://www.instagram.com/accounts/login/")
+                  val dialog = android.app.Dialog(this, android.R.style.Theme_DeviceDefault_NoActionBar)
+                  val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; fitsSystemWindows = true }
+                  box.addView(Button(this).apply { text = "وارد شدم، بستن"; setOnClickListener { saveCookies(); dialog.dismiss() } })
+                  box.addView(web, LinearLayout.LayoutParams(-1, 0, 1f))
+                  dialog.setContentView(box)
+                  dialog.show()
+              }
+
+              private fun saveCookies() {
+                  val cookies = CookieManager.getInstance().getCookie("https://www.instagram.com") ?: return
+                  if (!cookies.contains("sessionid=")) { show("ورود انجام نشد"); return }
+                  val expiry = System.currentTimeMillis() / 1000 + 30L * 24 * 3600
+                  val lines = cookies.split("; ").joinToString("\n") {
+                      ".instagram.com\tTRUE\t/\tTRUE\t$expiry\t${it.substringBefore("=")}\t${it.substringAfter("=")}"
+                  }
+                  File(filesDir, "cookies.txt").writeText("# Netscape HTTP Cookie File\n$lines\n")
+                  show("ورود ذخیره شد ✅")
+              }
+
+
+              // عکس، ویدیو و پست چندتایی اینستاگرام (نیاز به ورود)
+              private fun instagram(url: String, folder: File): Boolean {
+                  var code = Regex("""/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)""").find(url)?.groupValues?.get(1) ?: return false
+                  val cookies = CookieManager.getInstance().getCookie("https://www.instagram.com") ?: return false
+                  if (!cookies.contains("sessionid=")) return false
+                  if (code.length > 28) code = code.take(11)
+                  val letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+                  var id = java.math.BigInteger.ZERO
+                  for (c in code) id = id.shiftLeft(6).add(letters.indexOf(c).toBigInteger())
+                  val api = java.net.URL("https://www.instagram.com/api/v1/media/$id/info/").openConnection()
+                  api.setRequestProperty("Cookie", cookies)
+                  api.setRequestProperty("User-Agent", android.webkit.WebSettings.getDefaultUserAgent(this))
+                  api.setRequestProperty("X-IG-App-ID", "936619743392459")
+                  api.connectTimeout = 20000
+                  api.readTimeout = 20000
+                  val body = api.getInputStream().bufferedReader().use { it.readText() }
+                  val item = org.json.JSONObject(body).getJSONArray("items").getJSONObject(0)
+                  val carousel = item.optJSONArray("carousel_media")
+                  val media = if (carousel == null) listOf(item)
+                      else (0 until carousel.length()).map { carousel.getJSONObject(it) }
+                  media.forEachIndexed { index, m ->
+                      show("در حال دانلود ${index + 1} از ${media.size}...")
+                      val videos = m.optJSONArray("video_versions")
+                      val list = videos ?: m.getJSONObject("image_versions2").getJSONArray("candidates")
+                      val best = (0 until list.length()).map { list.getJSONObject(it) }
+                          .maxByOrNull { it.optInt("width") * it.optInt("height") }!!
+                      val file = File(folder, "${code}_${index + 1}" + if (videos != null) ".mp4" else ".jpg")
+                      val link = java.net.URL(best.getString("url")).openConnection()
+                      link.connectTimeout = 20000
+                      link.readTimeout = 30000
+                      try {
+                          link.getInputStream().use { from -> file.outputStream().use { from.copyTo(it) } }
+                      } catch (e: Exception) {
+                          file.delete()
+                          throw e
+                      }
+                  }
+                  return true
+              }
+
+
+              private fun download() {
+                  val url = Regex("""https?://\S+""").find(input.text.toString())?.value
+                  if (url == null) { show("اول لینک را وارد کنید"); return }
+                  if (Build.VERSION.SDK_INT < 30 &&
+                      checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                      show("اجازهٔ ذخیره‌سازی لازم است"); return
+                  }
+                  button.isEnabled = false
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  show("در حال آماده‌سازی...")
+                  thread {
+                      try {
+                          YoutubeDL.getInstance().init(applicationContext)
+                          FFmpeg.getInstance().init(applicationContext)
+                          try {
+                              YoutubeDL.getInstance().updateYoutubeDL(applicationContext, YoutubeDL.UpdateChannel.NIGHTLY)
+                          } catch (e: Exception) { }
+                          val folder = File(Environment.getExternalStoragePublicDirectory(
+                              Environment.DIRECTORY_DOWNLOADS), "MyDownloader")
+                          folder.mkdirs()
+                      val direct = url.contains("instagram.com") &&
+                          try { instagram(url, folder) } catch (e: Exception) { false }
+                      if (!direct) {
+                              val request = YoutubeDLRequest(url)
+                              request.addOption("-f", "bv*+ba/b")
+                              request.addOption("-S", "res:1080,vcodec:h264,acodec:m4a")
+                              request.addOption("--merge-output-format", "mp4")
+                              request.addOption("--no-playlist")
+                          request.addOption("--retries", "10")
+                          request.addOption("--fragment-retries", "10")
+                          val cookieFile = File(filesDir, "cookies.txt")
+                          if (url.contains("instagram.com") && cookieFile.exists())
+                              request.addOption("--cookies", cookieFile.absolutePath)
+                              request.addOption("--no-mtime")
+                              request.addOption("-o", folder.absolutePath + "/%(id)s.%(ext)s")
+                              YoutubeDL.getInstance().execute(request) { progress, _, _ ->
+                                  if (progress >= 0) show("در حال دانلود... ${progress.toInt()}%")
+                              }
+        
+                      }
+                      val files = folder.listFiles()?.map { it.absolutePath } ?: emptyList()
+                          MediaScannerConnection.scanFile(applicationContext, files.toTypedArray(), null, null)
+                          show("تمام شد ✅ در گالری ببینید")
+                      } catch (e: Exception) {
+                          val text = e.message ?: ""
+                      val hint = when {
+                          text.contains("log in", true) || text.contains("login", true) -> "ابتدا وارد اینستاگرام شوید"
+                          text.contains("resolve", true) || text.contains("timed out", true) -> "اینترنت یا VPN را بررسی کنید"
+                          text.contains("no video", true) -> "این پست ویدیو ندارد (برای عکس، وارد اینستاگرام شوید)"
+                          else -> "دانلود ناموفق بود"
+                      }
+                      show("$hint\n\n$text")
+                      }
+                      runOnUiThread {
+                          button.isEnabled = true
+                          window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                      }
+                  }
+              }
+          }
+          EOF
+
+      - run: gradle :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Downloader-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
